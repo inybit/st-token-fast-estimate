@@ -1,0 +1,24 @@
+.tfe-settings .tfe-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 0.9em;
+    padding: 2px 0;
+    opacity: 0.85;
+}
+
+.tfe-settings #tfe-stats {
+    font-family: var(--mono-font, monospace);
+    font-size: 0.85em;
+    text-align: right;
+}
+
+.tfe-settings #tfe-clear {
+    width: 100%;
+    margin-top: 6px;
+}
+
+.tfe-settings small.opacity50p {
+    display: block;
+    margin-bottom: 6px;
+}
