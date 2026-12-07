@@ -25,6 +25,28 @@ export async function refreshPanelMeta() {
     }
 }
 
+let metaTimer = null;
+
+/**
+ * Keep the meta row fresh: the persisted flag flips once IndexedDB opens and
+ * the cached-entry count grows as backfills land, so a one-shot paint shows
+ * stale values for the whole session.
+ */
+export function startPanelAutoRefresh(intervalMs = 2000) {
+    if (metaTimer) {
+        return;
+    }
+    metaTimer = setInterval(() => {
+        if (!document.getElementById('tfe-persist')) {
+            clearInterval(metaTimer);
+            metaTimer = null;
+            return;
+        }
+        void refreshPanelMeta();
+        updatePanelStats();
+    }, intervalMs);
+}
+
 export function setInactiveReason(reason) {
     const el = document.getElementById('tfe-persist');
     if (el) {

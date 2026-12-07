@@ -44,11 +44,22 @@ function openDb() {
         };
         req.onsuccess = () => {
             persisted = true;
-            resolve(req.result);
+            const db = req.result;
+            // Let a newer tab upgrade the schema instead of pinning this one.
+            db.onversionchange = () => {
+                try { db.close(); } catch (e) { /* ignore */ }
+                dbPromise = null;
+            };
+            resolve(db);
         };
         req.onerror = () => {
             console.debug(MODULE_NAME, 'indexedDB open failed', req.error);
             resolve(null);
+        };
+        // Another connection is holding an old version open; it is not fatal,
+        // the request will proceed once that connection closes.
+        req.onblocked = () => {
+            console.debug(MODULE_NAME, 'indexedDB open blocked by another connection');
         };
     });
     return dbPromise;

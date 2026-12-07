@@ -30,7 +30,7 @@
 import { MODULE_NAME, COUNT_PATH, getSettingsRoot, estimateTokens, stats } from './shared.js';
 import { storeSet, hydrateSyncCache } from './storage.js';
 import { writeStCache } from './st-cache.js';
-import { mountPanel, updatePanelStats, setInactiveReason, refreshPanelMeta } from './panel.js';
+import { mountPanel, updatePanelStats, setInactiveReason, refreshPanelMeta, startPanelAutoRefresh } from './panel.js';
 
 let installed = false;
 let originalAjax = null;
@@ -269,21 +269,29 @@ function boot() {
         console.warn(MODULE_NAME, 'inactive:', problems.join(', '));
     } else {
         installInterceptor();
-        // Hydrate the synchronous hit map so restarts keep their exact counts.
-        hydrateSyncCache(stats.syncCache)
-            .then(n => console.debug(MODULE_NAME, 'sync cache hydrated:', n))
-            .catch(() => {});
     }
 
-    mountPanel(() => {
-        if (problems.length) {
-            setInactiveReason(problems.join(', '));
-        } else {
-            refreshPanelMeta();
-        }
-    });
+    // Open the store first, then paint the panel: the panel shows persisted
+    // vs memory-only and the cached-entry count, both of which are only
+    // correct once IndexedDB has actually opened. Painting earlier left the
+    // panel stuck on "memory only — not persisted" for the whole session.
+    const ready = problems.length
+        ? Promise.resolve()
+        : hydrateSyncCache(stats.syncCache).then(n => {
+            console.debug(MODULE_NAME, 'sync cache hydrated:', n);
+        }).catch(() => {});
 
-    console.debug(MODULE_NAME, 'boot ok', problems.length ? `(inactive: ${problems.join(', ')})` : '');
+    ready.then(() => {
+        mountPanel(() => {
+            if (problems.length) {
+                setInactiveReason(problems.join(', '));
+            } else {
+                refreshPanelMeta();
+                startPanelAutoRefresh();
+            }
+        });
+        console.debug(MODULE_NAME, 'boot ok', problems.length ? `(inactive: ${problems.join(', ')})` : '');
+    });
 }
 
 const BOOT_RETRY_MS = 250;
