@@ -116,3 +116,40 @@ export async function storeCount() {
         req.onerror = () => resolve(memCache.size);
     });
 }
+
+/**
+ * Load every stored entry into the synchronous hit map.
+ * The interceptor cannot await, so it must consult a plain Map; IndexedDB is
+ * only touched here (at startup) and on writes.
+ * @returns {Promise<number>} number of hydrated entries
+ */
+export async function hydrateSyncCache(targetMap) {
+    const db = await openDb();
+    if (!db) {
+        for (const [k, v] of memCache) {
+            targetMap.set(k, v);
+        }
+        return targetMap.size;
+    }
+    return new Promise(resolve => {
+        try {
+            const tx = db.transaction(STORE.storeName, 'readonly');
+            const req = tx.objectStore(STORE.storeName).openCursor();
+            req.onsuccess = () => {
+                const cursor = req.result;
+                if (!cursor) {
+                    resolve(targetMap.size);
+                    return;
+                }
+                if (typeof cursor.value === 'number') {
+                    targetMap.set(cursor.key, cursor.value);
+                }
+                cursor.continue();
+            };
+            req.onerror = () => resolve(targetMap.size);
+        } catch (e) {
+            console.debug(MODULE_NAME, 'hydrate failed', e);
+            resolve(targetMap.size);
+        }
+    });
+}

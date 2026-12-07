@@ -1,200 +1,213 @@
 /**
  * Token Fast Estimate — SillyTavern extension entry point.
  *
- * SillyTavern counts tokens for every message of the outgoing context with one
- * awaited HTTP POST per message (countTokensOpenAIAsync in
- * public/scripts/tokenizers.js). ST exposes no module patch API and its export
- * bindings are read-only, so the only extension-side interception surface is
- * the network layer: jQuery.ajax -> XMLHttpRequest.
+ * THE PROBLEM
+ * SillyTavern builds the outgoing context by counting tokens for every message,
+ * one awaited HTTP POST per message (countTokensOpenAIAsync in
+ * public/scripts/tokenizers.js). With a cold token cache — first load, chat
+ * switch, squashSystemMessages — that is 50+ serial round-trips before
+ * /generate is even sent.
  *
- * For each tokenizer count request we:
- *   1. answer from our own cache if we know the true value,
- *   2. otherwise fabricate a byte-based estimate immediately (~0 ms),
- *   3. run the real request in the background and store the true value,
- * so the next identical call is exact.
+ * WHY THIS HOOKS jQuery.ajax
+ * The upstream fix (ransxd/sillytavern-incremental-save) deletes the `await`
+ * inside that loop so the loop stops waiting on the network. An extension
+ * cannot edit that source, but tokenizers.js calls the *global* `jQuery.ajax`
+ * (it does not import $ — it relies on window.jQuery) and awaits its result.
+ * Replacing window.jQuery.ajax lets us return an already-resolved thenable, so
+ * the `await` finishes in a microtask and the loop never blocks — the same
+ * effect as deleting the await, achieved from outside the source.
  *
- * We never write SillyTavern's own token cache: ST keys it with an internal,
- * non-exported getStringHash() that an extension cannot reproduce.
+ * WHAT IT DOES
+ *   1. tokenizer count requests -> answered immediately (cache or estimate) and
+ *      resolved right away;
+ *   2. the real count is fetched in the background with native fetch;
+ *   3. the real value is written back into SillyTavern's own token cache, so
+ *      ST's next lookup hits and is exact — no request at all.
+ *
+ * Every non-tokenizer jQuery.ajax call is forwarded untouched.
  */
 
 import { MODULE_NAME, COUNT_PATH, getSettingsRoot, estimateTokens, stats } from './shared.js';
-import { storeGet, storeSet } from './storage.js';
+import { storeSet, hydrateSyncCache } from './storage.js';
+import { writeStCache } from './st-cache.js';
 import { mountPanel, updatePanelStats, setInactiveReason, refreshPanelMeta } from './panel.js';
 
-const XHR = window.XMLHttpRequest;
-const origOpen = XHR.prototype.open;
-const origSend = XHR.prototype.send;
-const interceptState = new WeakMap();
-
 let installed = false;
+let originalAjax = null;
 
-function parseRequest(xhr) {
-    const st = interceptState.get(xhr);
-    if (!st) {
-        return null;
-    }
-    const url = st.url || '';
-    if (!COUNT_PATH.test(url)) {
-        return null;
-    }
-    if (typeof st.body !== 'string' || !st.body) {
-        return null;
-    }
-    let model;
+/** Tokenizer model from the request URL. */
+function getModelFromUrl(url) {
     try {
-        model = new URL(url, window.location.origin).searchParams.get('model') || '';
+        return new URL(url, window.location.origin).searchParams.get('model') || '';
     } catch (e) {
-        model = '';
+        return '';
     }
-    return { url, body: st.body, model };
 }
 
-/** Fabricate a completed response so jQuery.ajax resolves right away. */
-function fabricateResponse(xhr, jsonText) {
-    const define = (prop, value) => {
-        try {
-            Object.defineProperty(xhr, prop, { configurable: true, get: () => value });
-        } catch (e) {
-            /* non-configurable on some engines; dispatch below still runs */
-        }
-    };
-    define('readyState', 4);
-    define('status', 200);
-    define('statusText', 'OK');
-    define('responseText', jsonText);
-    define('response', jsonText);
-    if (xhr.responseType && xhr.responseType !== 'text') {
-        try {
-            define('response', JSON.parse(jsonText));
-        } catch (e) {
-            /* ignore: parsing our own payload cannot fail */
-        }
+/** Does this ajax options object target a tokenizer count endpoint? */
+function isCountRequest(options) {
+    if (!options || typeof options !== 'object') {
+        return false;
     }
+    const url = options.url;
+    if (typeof url !== 'string' || !COUNT_PATH.test(url)) {
+        return false;
+    }
+    return String(options.type || options.method || 'GET').toUpperCase() === 'POST';
+}
 
-    const fire = name => {
-        try {
-            xhr.dispatchEvent(new Event(name));
-        } catch (e) {
-            /* ignore */
+/** Minimal jqXHR-like object: thenable plus done/fail/always, like jQuery's. */
+function makeDeferred(result) {
+    const resolved = Promise.resolve(result);
+    const deferred = {
+        then: (onOk, onErr) => resolved.then(onOk, onErr),
+        catch: (onErr) => resolved.catch(onErr),
+        finally: (fn) => resolved.finally(fn),
+        done: (fn) => {
+            resolved.then(fn).catch(() => {});
+            return deferred;
+        },
+        fail: () => deferred,
+        always: (fn) => {
+            resolved.then(fn, fn).catch(() => {});
+            return deferred;
+        },
+        abort: () => deferred,
+        promise: () => deferred,
+        status: 200,
+        readyState: 4,
+        statusText: 'OK',
+        responseText: JSON.stringify(result),
+    };
+    return deferred;
+}
+
+/** Normalize the ajax data option into a message array. */
+function parseMessages(data) {
+    try {
+        const parsed = typeof data === 'string' ? JSON.parse(data) : data;
+        if (Array.isArray(parsed)) {
+            return parsed;
         }
-        const handler = xhr['on' + name];
-        if (typeof handler === 'function') {
-            try {
-                handler.call(xhr, new Event(name));
-            } catch (e) {
-                console.debug(MODULE_NAME, 'on' + name + ' handler threw', e);
+        return parsed == null ? [] : [parsed];
+    } catch (e) {
+        return [];
+    }
+}
+
+/** Background: fetch the real counts and persist them. */
+async function backfill(url, model, messages) {
+    for (const message of messages) {
+        const key = model + '\u0000' + JSON.stringify(message);
+        if (stats.pendingBackfill.has(key)) {
+            continue;
+        }
+        stats.pendingBackfill.add(key);
+        try {
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify([message]),
+                credentials: 'same-origin',
+            });
+            if (!response.ok) {
+                stats.realFail++;
+                continue;
             }
-        }
-    };
-    fire('readystatechange');
-    fire('load');
-    fire('loadend');
-}
-
-/** Send the real request out-of-band, bypassing our own interceptor. */
-function fetchReal(url, body, onDone) {
-    const net = new XHR();
-    origOpen.call(net, 'POST', url, true);
-    try {
-        net.setRequestHeader('Content-Type', 'application/json');
-    } catch (e) {
-        /* ignore */
-    }
-    net.onload = () => {
-        try {
-            onDone(Number(JSON.parse(net.responseText).token_count));
+            const data = await response.json();
+            const value = Number(data?.token_count);
+            if (!Number.isFinite(value)) {
+                stats.realFail++;
+                continue;
+            }
+            stats.realOk++;
+            await storeSet(key, value);
+            stats.syncCache.set(key, value);
+            await writeStCache(model, message, value);
         } catch (e) {
-            onDone(NaN);
+            stats.realFail++;
+        } finally {
+            stats.pendingBackfill.delete(key);
         }
-    };
-    net.onerror = () => onDone(NaN);
-    net.ontimeout = () => onDone(NaN);
-    origSend.call(net, body);
+    }
+    updatePanelStats();
 }
 
-const pending = new Map();
+/** Handle one tokenizer count request; returns a jqXHR-like deferred or null. */
+function handleCount(options) {
+    const url = options.url;
+    const model = getModelFromUrl(url);
+    const messages = parseMessages(options.data);
+    if (!messages.length) {
+        return null;
+    }
+
+    const bytesPerToken = getSettingsRoot().bytesPerToken;
+
+    // Sum per message: use a known value when we have one, otherwise estimate.
+    let total = 0;
+    let missing = [];
+    for (const message of messages) {
+        const key = model + '\u0000' + JSON.stringify(message);
+        const known = stats.syncCache.get(key);
+        if (typeof known === 'number') {
+            stats.served++;
+            total += known;
+        } else {
+            stats.estimated++;
+            total += estimateTokens(message, bytesPerToken);
+            missing.push(message);
+        }
+    }
+    updatePanelStats();
+
+    if (missing.length) {
+        void backfill(url, model, missing);
+    }
+
+    return makeDeferred({ token_count: total });
+}
 
 export function installInterceptor() {
     if (installed) {
         return;
     }
-    installed = true;
+    const jq = window.jQuery;
+    if (!jq || typeof jq.ajax !== 'function') {
+        return;
+    }
+    originalAjax = jq.ajax;
 
-    XHR.prototype.open = function (method, url, ...rest) {
-        interceptState.set(this, { url: String(url || ''), body: undefined });
-        return origOpen.call(this, method, url, ...rest);
-    };
-
-    XHR.prototype.send = function (body) {
-        const st = interceptState.get(this);
-        if (st) {
-            st.body = body;
-        }
-
-        const req = parseRequest(this);
-        if (!req || !getSettingsRoot().enabled) {
-            return origSend.call(this, body);
-        }
-
-        const key = req.model + '\u0000' + req.body;
-        const xhr = this;
-
-        (async () => {
-            const known = await storeGet(key);
-            if (known !== undefined) {
-                stats.served++;
-                fabricateResponse(xhr, JSON.stringify({ token_count: known }));
-                updatePanelStats();
-                return;
-            }
-
-            let payload;
-            try {
-                payload = JSON.parse(req.body);
-            } catch (e) {
-                payload = req.body;
-            }
-            stats.estimated++;
-            fabricateResponse(xhr, JSON.stringify({
-                token_count: estimateTokens(payload, getSettingsRoot().bytesPerToken),
-            }));
-            updatePanelStats();
-
-            // Backfill: coalesce concurrent identical requests.
-            if (pending.has(key)) {
-                return;
-            }
-            pending.set(key, true);
-            fetchReal(req.url, req.body, value => {
-                pending.delete(key);
-                if (Number.isFinite(value) && value > 0) {
-                    stats.realOk++;
-                    storeSet(key, value);
-                } else {
-                    stats.realFail++;
+    jq.ajax = function (options, ...rest) {
+        try {
+            if (isCountRequest(options) && getSettingsRoot().enabled) {
+                const handled = handleCount(options);
+                if (handled) {
+                    return handled;
                 }
-                updatePanelStats();
-            });
-        })();
-
-        // Fully handled here; never fall through to the network layer.
-        return undefined;
+            }
+        } catch (e) {
+            console.debug(MODULE_NAME, 'interceptor fell through to original ajax', e);
+        }
+        return originalAjax.call(this, options, ...rest);
     };
+
+    installed = true;
+    console.debug(MODULE_NAME, 'jQuery.ajax interceptor installed');
 }
 
 export function uninstallInterceptor() {
-    if (!installed) {
+    if (!installed || !window.jQuery || !originalAjax) {
         return;
     }
-    XHR.prototype.open = origOpen;
-    XHR.prototype.send = origSend;
+    window.jQuery.ajax = originalAjax;
     installed = false;
 }
 
 function featureDetect() {
     const problems = [];
-    if (typeof XHR !== 'function') {
-        problems.push('XMLHttpRequest missing');
+    if (!window.jQuery || typeof window.jQuery.ajax !== 'function') {
+        problems.push('jQuery.ajax missing');
     }
     return problems;
 }
@@ -205,7 +218,10 @@ jQuery(() => {
         console.warn(MODULE_NAME, 'inactive:', problems.join(', '));
     } else {
         installInterceptor();
-        console.debug(MODULE_NAME, 'interceptor installed');
+        // Hydrate the synchronous hit map so restarts keep their exact counts.
+        hydrateSyncCache(stats.syncCache)
+            .then(n => console.debug(MODULE_NAME, 'sync cache hydrated:', n))
+            .catch(() => {});
     }
 
     mountPanel(() => {
