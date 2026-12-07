@@ -18,29 +18,42 @@ export const STORE = {
     storeName: 'counts',
 };
 
+const SETTINGS_KEY = 'token-fast-estimate:settings';
+
+/**
+ * Settings live in localStorage, not in SillyTavern's extension_settings.
+ * ST 1.19+ keeps extension_settings as an ES-module export that is not on
+ * `window`, so a third-party extension cannot reach it without importing ST's
+ * own modules by relative path — fragile across install layouts. The
+ * interceptor needs none of ST's state, so we keep our own store and stay
+ * independent of ST's module graph.
+ */
 export function getSettingsRoot() {
-    if (!window.extension_settings) {
-        window.extension_settings = {};
+    let s = { ...DEFAULTS };
+    try {
+        const raw = window.localStorage?.getItem(SETTINGS_KEY);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') {
+                s = { ...s, ...parsed };
+            }
+        }
+    } catch (e) {
+        console.debug(MODULE_NAME, 'settings read failed, using defaults', e);
     }
-    if (!window.extension_settings[MODULE_NAME] || typeof window.extension_settings[MODULE_NAME] !== 'object') {
-        window.extension_settings[MODULE_NAME] = { ...DEFAULTS };
-    }
-    const s = window.extension_settings[MODULE_NAME];
     for (const k of Object.keys(DEFAULTS)) {
-        if (s[k] === undefined) {
+        if (s[k] === undefined || s[k] === null) {
             s[k] = DEFAULTS[k];
         }
     }
     return s;
 }
 
-export function saveSettings() {
-    if (typeof window.saveSettingsDebounced === 'function') {
-        try {
-            window.saveSettingsDebounced();
-        } catch (e) {
-            console.debug(MODULE_NAME, 'settings save skipped', e);
-        }
+export function saveSettings(settings) {
+    try {
+        window.localStorage?.setItem(SETTINGS_KEY, JSON.stringify(settings ?? getSettingsRoot()));
+    } catch (e) {
+        console.debug(MODULE_NAME, 'settings write failed', e);
     }
 }
 

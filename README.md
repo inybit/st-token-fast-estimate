@@ -93,6 +93,10 @@ https://github.com/inybit/st-token-fast-estimate
 | Session | 本次会话统计：缓存命中 / 估算 / 回填成功 / 回填失败 |
 | Clear cache | 清空扩展自己的缓存 |
 
+设置（开关、比率）存在浏览器 `localStorage`（key `token-fast-estimate:settings`），**不使用** ST 的 `extension_settings`。原因：ST 1.19+ 把它改成了 ES module 导出，不再挂到 `window` 上，第三方扩展只能靠相对路径 import ST 内部模块才能拿到，跨安装布局脆弱。本扩展的拦截器不需要 ST 的任何状态，因此完全独立于 ST 的模块图。
+
+副作用：设置是 per-browser 的，换设备不跟随；换浏览器需要重设一次。
+
 ## 缓存归属（重要）
 
 本扩展**不写 SillyTavern 自己的 token 缓存**。ST 用内部未导出的 `getStringHash()` 生成缓存 key，扩展侧无法复现，硬写进去只会污染它。

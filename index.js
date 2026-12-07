@@ -196,9 +196,6 @@ function featureDetect() {
     if (typeof XHR !== 'function') {
         problems.push('XMLHttpRequest missing');
     }
-    if (!window.extension_settings && typeof window.saveSettingsDebounced !== 'function') {
-        problems.push('extension_settings missing');
-    }
     return problems;
 }
 

@@ -74,13 +74,13 @@ export function buildSettingsUi() {
 
     enabled.addEventListener('change', () => {
         settings.enabled = enabled.checked;
-        saveSettings();
+        saveSettings(settings);
     });
     ratio.addEventListener('change', () => {
         const v = Number(ratio.value);
         settings.bytesPerToken = Number.isFinite(v) && v >= 1 ? v : DEFAULTS.bytesPerToken;
         ratio.value = String(settings.bytesPerToken);
-        saveSettings();
+        saveSettings(settings);
     });
     document.getElementById('tfe-clear').addEventListener('click', async () => {
         await storeClear();

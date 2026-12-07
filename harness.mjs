@@ -60,8 +60,13 @@ function installGlobals() {
     globalThis.XMLHttpRequest = MockXHR;
     globalThis.location = { origin: 'http://localhost:8000' };
     globalThis.jQuery = fn => { if (typeof fn === 'function') fn(); };
-    globalThis.extension_settings = {};
-    globalThis.saveSettingsDebounced = () => {};
+    // Minimal localStorage so settings round-trip like they do in the browser.
+    const mem = new Map();
+    globalThis.localStorage = {
+        getItem: k => (mem.has(k) ? mem.get(k) : null),
+        setItem: (k, v) => mem.set(k, String(v)),
+        removeItem: k => mem.delete(k),
+    };
     globalThis.document = { getElementById: () => null };
     globalThis.indexedDB = undefined; // force the memory-only path
     globalThis.window = globalThis;
