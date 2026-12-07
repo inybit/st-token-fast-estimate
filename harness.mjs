@@ -87,6 +87,10 @@ function installGlobals() {
     globalThis.XMLHttpRequest = MockXHR;
     globalThis.location = { origin: 'http://localhost:8000' };
     globalThis.fetch = async (url, init) => {
+        // CSRF token endpoint: instant, no network cost.
+        if (String(url).includes('/csrf-token')) {
+            return { ok: true, status: 200, json: async () => ({ token: 'test-token' }) };
+        }
         MockXHR.realCalls++;
         const arr = JSON.parse(init.body);
         const n = arr.reduce((a, m) => a + (m.content?.length ?? 0), 0);

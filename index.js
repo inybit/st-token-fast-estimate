@@ -95,6 +95,68 @@ function parseMessages(data) {
     }
 }
 
+/**
+ * ST rejects /api/* POSTs without the CSRF header (403). jQuery.ajax gets it
+ * injected by ST's own ajaxPrefilter, but native fetch does not, so the
+ * background backfill has to fetch the token itself. It is stable for the
+ * session; cache it and refresh only if a request comes back 403.
+ */
+let csrfToken = null;
+let csrfPromise = null;
+
+function getCsrfToken({ force = false } = {}) {
+    if (!force && csrfToken) {
+        return Promise.resolve(csrfToken);
+    }
+    if (!force && csrfPromise) {
+        return csrfPromise;
+    }
+    csrfPromise = fetch('/csrf-token', { credentials: 'same-origin' })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+            const t = data?.token;
+            if (typeof t === 'string' && t) {
+                csrfToken = t;
+                return t;
+            }
+            return null;
+        })
+        .catch(() => null)
+        .finally(() => {
+            csrfPromise = null;
+        });
+    return csrfPromise;
+}
+
+/**
+ * POST one message to the count endpoint and return its real token count.
+ * Retries once with a fresh CSRF token if the server answers 403 (stale token).
+ * @returns {Promise<number>} NaN when the count cannot be obtained.
+ */
+async function fetchOne(url, message, retried = false) {
+    const token = await getCsrfToken({ force: retried });
+    if (!token) {
+        return NaN;
+    }
+    const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'X-CSRF-Token': token,
+        },
+        body: JSON.stringify([message]),
+        credentials: 'same-origin',
+    });
+    if (response.status === 403 && !retried) {
+        return fetchOne(url, message, true);
+    }
+    if (!response.ok) {
+        return NaN;
+    }
+    const data = await response.json();
+    return Number(data?.token_count);
+}
+
 /** Background: fetch the real counts and persist them. */
 async function backfill(url, model, messages) {
     for (const message of messages) {
@@ -104,19 +166,8 @@ async function backfill(url, model, messages) {
         }
         stats.pendingBackfill.add(key);
         try {
-            const response = await fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify([message]),
-                credentials: 'same-origin',
-            });
-            if (!response.ok) {
-                stats.realFail++;
-                continue;
-            }
-            const data = await response.json();
-            const value = Number(data?.token_count);
-            if (!Number.isFinite(value)) {
+            const value = await fetchOne(url, message);
+            if (!Number.isFinite(value) || value <= 0) {
                 stats.realFail++;
                 continue;
             }
