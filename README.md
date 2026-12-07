@@ -77,7 +77,7 @@ warm exact?       : YES — matches the real tokenizer
 SillyTavern → 扩展（Extensions）→ **Install extension** → 填入本仓库地址：
 
 ```
-https://github.com/inybit/sillytavern-token-fast-estimate
+https://github.com/inybit/st-token-fast-estimate
 ```
 
 安装后刷新页面，在 **扩展设置** 面板中找到「Token Fast Estimate」条目。
