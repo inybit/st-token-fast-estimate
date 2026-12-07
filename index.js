@@ -212,7 +212,7 @@ function featureDetect() {
     return problems;
 }
 
-jQuery(() => {
+function boot() {
     const problems = featureDetect();
     if (problems.length) {
         console.warn(MODULE_NAME, 'inactive:', problems.join(', '));
@@ -231,4 +231,39 @@ jQuery(() => {
             refreshPanelMeta();
         }
     });
-});
+
+    console.debug(MODULE_NAME, 'boot ok', problems.length ? `(inactive: ${problems.join(', ')})` : '');
+}
+
+const BOOT_RETRY_MS = 250;
+const MAX_BOOT_RETRIES = 40; // ~10s
+
+/**
+ * Do NOT call the bare global `jQuery(...)` here.
+ *
+ * ST loads this file as `<script type="module">`, and module scope does not
+ * resolve undeclared globals the way a classic script does at that moment —
+ * a bare `jQuery(...)` at module top level throws `ReferenceError: jQuery is
+ * not defined`, which aborts the whole module before any of it runs (no
+ * interceptor, no panel) while leaving `import` of sibling modules working.
+ * Wait for jQuery on `window` instead, with a bounded retry.
+ */
+function startWhenReady(attempt = 0) {
+    if (window.jQuery && typeof window.jQuery.ajax === 'function') {
+        try {
+            window.jQuery(boot);
+        } catch (e) {
+            console.debug(MODULE_NAME, 'jQuery ready callback failed, booting directly', e);
+            boot();
+        }
+        return;
+    }
+    if (attempt >= MAX_BOOT_RETRIES) {
+        console.warn(MODULE_NAME, 'inactive: jQuery never appeared');
+        mountPanel(() => setInactiveReason('jQuery missing'));
+        return;
+    }
+    setTimeout(() => startWhenReady(attempt + 1), BOOT_RETRY_MS);
+}
+
+startWhenReady();
