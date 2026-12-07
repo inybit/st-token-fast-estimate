@@ -17,20 +17,27 @@
  * the `await` finishes in a microtask and the loop never blocks — the same
  * effect as deleting the await, achieved from outside the source.
  *
+ * The count order is untouched: ST still asks for every message in sequence,
+ * still waits for each answer. Only the answer's source changes, from a
+ * round-trip to a local byte-count estimate.
+ *
  * WHAT IT DOES
- *   1. tokenizer count requests -> answered immediately (cache or estimate) and
- *      resolved right away;
- *   2. the real count is fetched in the background with native fetch;
- *   3. the real value is written back into SillyTavern's own token cache, so
- *      ST's next lookup hits and is exact — no request at all.
+ *   1. tokenizer count requests -> answered immediately with an estimate;
+ *   2. nothing is persisted and no per-message request is sent;
+ *   3. sparsely (1 in 5 while cold, then 1 in 50) one message is sent to the
+ *      server on idle time purely to keep the bytes-per-token divisor honest.
  *
  * Every non-tokenizer jQuery.ajax call is forwarded untouched.
  */
 
-import { MODULE_NAME, COUNT_PATH, getSettingsRoot, estimateTokens, stats, makeCacheKey } from './shared.js';
-import { storeSet, hydrateSyncCache, isPersisted, storeCount } from './storage.js';
-import { writeStCache } from './st-cache.js';
-import { mountPanel, updatePanelStats, setInactiveReason, refreshPanelMeta, startPanelAutoRefresh, isPanelTimerRunning } from './panel.js';
+import {
+    MODULE_NAME, COUNT_PATH, getSettingsRoot, estimateTokens, activeRatio,
+    loadCalibration, calibration, stats, isSampleDue, CALIBRATION,
+} from './shared.js';
+import { queueSample, isSampling } from './sampler.js';
+import {
+    mountPanel, updatePanelStats, setInactiveReason, startPanelAutoRefresh,
+} from './panel.js';
 
 let installed = false;
 let originalAjax = null;
@@ -96,124 +103,38 @@ function parseMessages(data) {
 }
 
 /**
- * ST rejects /api/* POSTs without the CSRF header (403). jQuery.ajax gets it
- * injected by ST's own ajaxPrefilter, but native fetch does not, so the
- * background backfill has to fetch the token itself. It is stable for the
- * session; cache it and refresh only if a request comes back 403.
+ * Answer one tokenizer count request from local estimation.
+ *
+ * Must stay synchronous apart from the fire-and-forget sample: ST awaits this
+ * result before it will send /generate, so any blocking work here reintroduces
+ * exactly the stall the extension exists to remove.
+ *
+ * @returns {object|null} A jqXHR-like deferred, or null to fall through.
  */
-let csrfToken = null;
-let csrfPromise = null;
-
-function getCsrfToken({ force = false } = {}) {
-    if (!force && csrfToken) {
-        return Promise.resolve(csrfToken);
-    }
-    if (!force && csrfPromise) {
-        return csrfPromise;
-    }
-    csrfPromise = fetch('/csrf-token', { credentials: 'same-origin' })
-        .then(r => (r.ok ? r.json() : null))
-        .then(data => {
-            const t = data?.token;
-            if (typeof t === 'string' && t) {
-                csrfToken = t;
-                return t;
-            }
-            return null;
-        })
-        .catch(() => null)
-        .finally(() => {
-            csrfPromise = null;
-        });
-    return csrfPromise;
-}
-
-/**
- * POST one message to the count endpoint and return its real token count.
- * Retries once with a fresh CSRF token if the server answers 403 (stale token).
- * @returns {Promise<number>} NaN when the count cannot be obtained.
- */
-async function fetchOne(url, message, retried = false) {
-    const token = await getCsrfToken({ force: retried });
-    if (!token) {
-        return NaN;
-    }
-    const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'X-CSRF-Token': token,
-        },
-        body: JSON.stringify([message]),
-        credentials: 'same-origin',
-    });
-    if (response.status === 403 && !retried) {
-        return fetchOne(url, message, true);
-    }
-    if (!response.ok) {
-        return NaN;
-    }
-    const data = await response.json();
-    return Number(data?.token_count);
-}
-
-/** Background: fetch the real counts and persist them. */
-async function backfill(url, model, messages) {
-    for (const message of messages) {
-        const key = makeCacheKey(model, message);
-        if (stats.pendingBackfill.has(key)) {
-            continue;
-        }
-        stats.pendingBackfill.add(key);
-        try {
-            const value = await fetchOne(url, message);
-            if (!Number.isFinite(value) || value <= 0) {
-                stats.realFail++;
-                continue;
-            }
-            stats.realOk++;
-            await storeSet(key, value);
-            stats.syncCache.set(key, value);
-            await writeStCache(model, message, value);
-        } catch (e) {
-            stats.realFail++;
-        } finally {
-            stats.pendingBackfill.delete(key);
-        }
-    }
-    updatePanelStats();
-}
-
-/** Handle one tokenizer count request; returns a jqXHR-like deferred or null. */
 function handleCount(options) {
     const url = options.url;
-    const model = getModelFromUrl(url);
     const messages = parseMessages(options.data);
     if (!messages.length) {
         return null;
     }
 
-    const bytesPerToken = getSettingsRoot().bytesPerToken;
+    const settings = getSettingsRoot();
+    const ratio = activeRatio(settings);
 
-    // Sum per message: use a known value when we have one, otherwise estimate.
     let total = 0;
-    let missing = [];
     for (const message of messages) {
-        const key = makeCacheKey(model, message);
-        const known = stats.syncCache.get(key);
-        if (typeof known === 'number') {
-            stats.served++;
-            total += known;
-        } else {
-            stats.estimated++;
-            total += estimateTokens(message, bytesPerToken);
-            missing.push(message);
-        }
+        total += estimateTokens(message, ratio);
     }
+    stats.estimated++;
     updatePanelStats();
 
-    if (missing.length) {
-        void backfill(url, model, missing);
+    // At most one message per request is sampled, and only when due. The
+    // estimate above already answered the caller. Skipping the due-check while
+    // a sample is in flight keeps the sparse sampling window from being spent
+    // on messages that could not have been sent anyway.
+    if (!isSampling() && isSampleDue(settings)) {
+        const pick = messages[messages.length - 1];
+        queueSample(url, pick, updatePanelStats);
     }
 
     return makeDeferred({ token_count: total });
@@ -268,42 +189,35 @@ function boot() {
     if (problems.length) {
         console.warn(MODULE_NAME, 'inactive:', problems.join(', '));
     } else {
+        loadCalibration();
         installInterceptor();
     }
 
-    // Open the store first, then paint the panel: the panel shows persisted
-    // vs memory-only and the cached-entry count, both of which are only
-    // correct once IndexedDB has actually opened. Painting earlier left the
-    // panel stuck on "memory only — not persisted" for the whole session.
-    const ready = problems.length
-        ? Promise.resolve()
-        : hydrateSyncCache(stats.syncCache).then(n => {
-            console.debug(MODULE_NAME, 'sync cache hydrated:', n);
-        }).catch(() => {});
-
-    ready.then(() => {
-        mountPanel(() => {
-            if (problems.length) {
-                setInactiveReason(problems.join(', '));
-            } else {
-                refreshPanelMeta();
-                startPanelAutoRefresh();
-            }
-        });
-        console.debug(MODULE_NAME, 'boot ok', problems.length ? `(inactive: ${problems.join(', ')})` : '');
+    mountPanel(() => {
+        if (problems.length) {
+            setInactiveReason(problems.join(', '));
+        } else {
+            updatePanelStats();
+            startPanelAutoRefresh();
+        }
     });
 
-    // Diagnostic handle: the panel can only show a summary, and a stale label
-    // is indistinguishable from a broken store by looking at the DOM alone.
-    // Expose the live module state so `__tfe` answers what the panel shows.
+    // Diagnostic handle: the panel only shows a summary, and a stale label is
+    // indistinguishable from a wrong ratio without reading module state.
     window.__tfe = {
-        isPersisted,
-        storeCount,
         stats,
+        calibration,
+        CALIBRATION,
+        getSettings: getSettingsRoot,
+        getRatio: sideRatio,
         problems,
-        refresh: refreshPanelMeta,
-        isTimerRunning: () => isPanelTimerRunning(),
     };
+
+    console.debug(MODULE_NAME, 'boot ok', problems.length ? `(inactive: ${problems.join(', ')})` : '');
+}
+
+function sideRatio() {
+    return { active: activeRatio(getSettingsRoot()), calibrated: calibration.ratio, samples: calibration.samples.length };
 }
 
 const BOOT_RETRY_MS = 250;

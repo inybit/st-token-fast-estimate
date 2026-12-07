@@ -13,9 +13,15 @@
     text-align: right;
 }
 
-.tfe-settings #tfe-clear {
+.tfe-settings #tfe-reset {
     width: 100%;
     margin-top: 6px;
+}
+
+.tfe-settings #tfe-ratio-now {
+    font-family: var(--mono-font, monospace);
+    font-size: 0.85em;
+    text-align: right;
 }
 
 .tfe-settings small.opacity50p {

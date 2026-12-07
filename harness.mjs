@@ -1,20 +1,23 @@
 /**
  * Simulated harness — NOT real SillyTavern.
  *
- * Verifies the one claim that matters: with window.jQuery.ajax replaced, a
- * faithful replay of ST 1.19.1's countTokensOpenAIAsync() loop (one awaited
- * POST per message) finishes without waiting on the network.
- *
- * The mock costs RTT_MS per real HTTP call, so a loop that actually blocks
- * shows RTT * N; a short-circuited loop shows ~0.
+ * Verifies the claims that matter for the estimate-only design:
+ *   1. a faithful replay of ST 1.19.1's countTokensOpenAIAsync() loop (one
+ *      awaited POST per message) no longer waits on the network;
+ *   2. the extension sends almost no HTTP: only sparse calibration samples;
+ *   3. calibration converges on a ratio that shrinks the estimate error.
  *
  * Run: node harness.mjs
  */
 
-const RTT_MS = 900;      // your observed per-request latency
+const RTT_MS = 900;      // observed per-request latency
 const MESSAGES = 50;
 const CONTENT = '这是一段用于测试的中文消息内容，混有 English words 和标点。';
 const URL_COUNT = '/api/tokenizers/openai/count?model=gpt-4o';
+
+// The "real" tokenizer the mock server uses. Deliberately different from the
+// extension's default 3.35 divisor so calibration has something to fix.
+const TRUE_CHARS_PER_TOKEN = 1.6;
 
 // ---------------------------------------------------------------- mock net
 
@@ -39,7 +42,7 @@ class MockXHR {
         setTimeout(() => {
             this.readyState = 4;
             this.status = 200;
-            this.responseText = JSON.stringify({ token_count: Math.ceil(n / 1.6) });
+            this.responseText = JSON.stringify({ token_count: Math.ceil(n / TRUE_CHARS_PER_TOKEN) });
             this.response = this.responseText;
             this.dispatchEvent({ type: 'readystatechange' });
             this.dispatchEvent({ type: 'load' });
@@ -95,7 +98,7 @@ function installGlobals() {
         const arr = JSON.parse(init.body);
         const n = arr.reduce((a, m) => a + (m.content?.length ?? 0), 0);
         await new Promise(r => setTimeout(r, MockXHR.RTT));
-        return { ok: true, status: 200, json: async () => ({ token_count: Math.ceil(n / 1.6) }) };
+        return { ok: true, status: 200, json: async () => ({ token_count: Math.ceil(n / TRUE_CHARS_PER_TOKEN) }) };
     };
     const mem = new Map();
     globalThis.localStorage = {
@@ -103,13 +106,7 @@ function installGlobals() {
         setItem: (k, v) => mem.set(k, String(v)),
         removeItem: k => mem.delete(k),
     };
-    globalThis.sessionStorage = { getItem: () => null, setItem: () => {} };
     globalThis.document = { getElementById: () => null };
-    globalThis.indexedDB = undefined;   // force the memory-only path
-    globalThis.localforage = undefined;
-    globalThis.characters = [{ chat: 'testchat' }];
-    globalThis.this_chid = 0;
-    globalThis.selected_group = null;
     globalThis.window = globalThis;
 
     const jq = function (fn) { if (typeof fn === 'function') fn(); };
@@ -141,27 +138,47 @@ async function replay() {
         total += Number(data.token_count);
     }
     const ms = Number(process.hrtime.bigint() - t0) / 1e6;
-    return { ms, total, calls: MockXHR.realCalls };
+    return { ms, total };
 }
+
+const pctError = (est, real) => (real ? ((est - real) / real) * 100 : NaN);
 
 // ---------------------------------------------------------------- run
 
 MockXHR.realCalls = 0;
 const baseline = await replay();
+const baselineCalls = MockXHR.realCalls;
 
 await import('./index.js');           // loads the extension, replaces jQuery.ajax
-MockXHR.realCalls = 0;
-const cold = await replay();
 
-await new Promise(r => setTimeout(r, MockXHR.RTT * 3));
 MockXHR.realCalls = 0;
-const warm = await replay();
+const estimated = await replay();
+
+// Drain calibration samples across several simulated turns. In real use the
+// user sends turns over time; the sampler is capped at one in-flight request,
+// so sample throughput is bounded by RTT + idle delay (~1 per 2s here).
+// 60 turns * 50 counts = 3000 due-checks; give the sampler ~40s of wall time.
+for (let turn = 0; turn < 12; turn++) {
+    await replay();
+    await new Promise(r => setTimeout(r, 3200));
+}
+await new Promise(r => setTimeout(r, 2500));
+
+const { calibration, activeRatio, getSettingsRoot } = await import('./shared.js');
+
+const activeRatioNow = activeRatio(getSettingsRoot());
+const estimatedWithRatio = Math.round(messages.reduce(
+    (a, m) => a + Math.ceil(new TextEncoder().encode(JSON.stringify(m)).length / activeRatioNow), 0));
 
 console.log('--- simulated (NOT real ST) ---');
-console.log(`RTT=${RTT_MS}ms  messages=${MESSAGES}  (mock tokenizer = chars/1.6)`);
-console.log(`baseline (no ext) : ${baseline.ms.toFixed(0)} ms  ${baseline.calls} HTTP   tokens=${baseline.total}`);
-console.log(`cold cache (1st)  : ${cold.ms.toFixed(0)} ms  ${cold.calls} bg HTTP  tokens=${cold.total}`);
-console.log(`warm cache (2nd)  : ${warm.ms.toFixed(0)} ms  ${warm.calls} HTTP   tokens=${warm.total}`);
-console.log(`warm exact?       : ${warm.total === baseline.total ? 'YES — matches the real tokenizer' : `NO — ${warm.total} vs ${baseline.total}`}`);
-console.log(`loop blocked?     : ${cold.ms > baseline.ms * 0.5 ? 'YES (bad)' : 'NO (good)'}`);
+console.log(`RTT=${RTT_MS}ms  messages=${MESSAGES}  (mock tokenizer = chars/${TRUE_CHARS_PER_TOKEN})`);
+console.log(`baseline (no ext) : ${baseline.ms.toFixed(0)} ms  ${baselineCalls} HTTP  tokens=${baseline.total}`);
+console.log(`with extension    : ${estimated.ms.toFixed(0)} ms  ${MockXHR.realCalls} HTTP (samples)  tokens=${estimated.total}`);
+console.log(`loop blocked?     : ${estimated.ms > baseline.ms * 0.5 ? 'YES (bad)' : 'NO (good)'}`);
+console.log(`HTTP reduction    : ${baselineCalls} -> ${MockXHR.realCalls} requests`);
+console.log('');
+console.log(`calibration ratio : ${activeRatioNow.toFixed(3)}  (samples=${calibration.samples.length})`);
+const errBefore = pctError(estimated.total, baseline.total);
+const errAfter = pctError(estimatedWithRatio, baseline.total);
+console.log(`estimate error    : ${errBefore.toFixed(1)}% at default ratio -> ${errAfter.toFixed(1)}% at calibrated ratio`);
 process.exit(0);

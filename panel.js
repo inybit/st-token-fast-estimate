@@ -2,59 +2,52 @@
  * Token Fast Estimate — settings panel.
  */
 
-import { MODULE_NAME, DEFAULTS, getSettingsRoot, saveSettings, stats, resetStats } from './shared.js';
-import { isPersisted, storeClear, storeCount } from './storage.js';
-
-export function updatePanelStats() {
-    const el = document.getElementById('tfe-stats');
-    if (!el) {
-        return;
-    }
-    const failed = stats.realFail ? ` · failed ${stats.realFail}` : '';
-    el.textContent = `cache ${stats.served} · estimated ${stats.estimated} · backfilled ${stats.realOk}${failed}`;
-}
-
-export async function refreshPanelMeta() {
-    const persistedEl = document.getElementById('tfe-persist');
-    if (persistedEl) {
-        persistedEl.textContent = isPersisted() ? 'IndexedDB (persistent)' : 'memory only — not persisted';
-    }
-    const countEl = document.getElementById('tfe-count');
-    if (countEl) {
-        countEl.textContent = String(await storeCount());
-    }
-}
+import {
+    MODULE_NAME, DEFAULTS, getSettingsRoot, saveSettings, stats, resetStats,
+    calibration, CALIBRATION, activeRatio,
+} from './shared.js';
 
 let metaTimer = null;
 
-export function isPanelTimerRunning() {
-    return metaTimer !== null;
+export function updatePanelStats() {
+    const el = document.getElementById('tfe-stats');
+    if (el) {
+        const failed = stats.sampleFail ? ` · failed ${stats.sampleFail}` : '';
+        el.textContent = `estimated ${stats.estimated} · sampled ${stats.sampled} · ok ${stats.sampleOk}${failed}`;
+    }
+
+    const ratioEl = document.getElementById('tfe-ratio-now');
+    if (ratioEl) {
+        const settings = getSettingsRoot();
+        const active = activeRatio(settings);
+        const calibrated = settings.autoCalibrate && calibration.samples.length >= CALIBRATION.updateEvery;
+        const source = calibrated ? `auto, ${calibration.samples.length} samples` : 'manual';
+        ratioEl.textContent = `${active.toFixed(2)} (${source})`;
+    }
 }
 
-/**
- * Keep the meta row fresh: the persisted flag flips once IndexedDB opens and
- * the cached-entry count grows as backfills land, so a one-shot paint shows
- * stale values for the whole session.
- */
 export function startPanelAutoRefresh(intervalMs = 2000) {
     if (metaTimer) {
         return;
     }
     metaTimer = setInterval(() => {
-        if (!document.getElementById('tfe-persist')) {
+        if (!document.getElementById('tfe-stats')) {
             clearInterval(metaTimer);
             metaTimer = null;
             return;
         }
-        void refreshPanelMeta();
         updatePanelStats();
     }, intervalMs);
 }
 
+export function isPanelTimerRunning() {
+    return metaTimer !== null;
+}
+
 export function setInactiveReason(reason) {
-    const el = document.getElementById('tfe-persist');
+    const el = document.getElementById('tfe-stats');
     if (el) {
-        el.textContent = 'INACTIVE: ' + reason;
+        el.textContent = `INACTIVE: ${reason}`;
     }
 }
 
@@ -70,14 +63,17 @@ const TEMPLATE = `
                 <input id="tfe-enabled" type="checkbox">
                 <span>Enable fast token estimation</span>
             </label>
+            <label class="checkbox_label" for="tfe-calibrate">
+                <input id="tfe-calibrate" type="checkbox">
+                <span>Auto-calibrate ratio from sparse samples</span>
+            </label>
             <label for="tfe-ratio">Bytes per token</label>
             <input id="tfe-ratio" class="text_pole" type="number" min="1" max="10" step="0.05">
             <small class="opacity50p">Matches SillyTavern's own fallback (3.35). Raise it if counts run high.</small>
             <hr>
-            <div class="tfe-row"><span>Status</span><span id="tfe-persist">—</span></div>
-            <div class="tfe-row"><span>Cached entries</span><span id="tfe-count">—</span></div>
+            <div class="tfe-row"><span>Active ratio</span><span id="tfe-ratio-now">—</span></div>
             <div class="tfe-row"><span>Session</span><span id="tfe-stats">—</span></div>
-            <button id="tfe-clear" class="menu_button">Clear cache</button>
+            <button id="tfe-reset" class="menu_button">Reset session counters</button>
         </div>
     </div>
 </div>`;
@@ -94,32 +90,38 @@ export function buildSettingsUi() {
 
     const settings = getSettingsRoot();
     const enabled = document.getElementById('tfe-enabled');
+    const calibrate = document.getElementById('tfe-calibrate');
     const ratio = document.getElementById('tfe-ratio');
     enabled.checked = !!settings.enabled;
+    calibrate.checked = !!settings.autoCalibrate;
     ratio.value = String(settings.bytesPerToken);
 
     enabled.addEventListener('change', () => {
         settings.enabled = enabled.checked;
         saveSettings(settings);
+        updatePanelStats();
+    });
+    calibrate.addEventListener('change', () => {
+        settings.autoCalibrate = calibrate.checked;
+        saveSettings(settings);
+        updatePanelStats();
     });
     ratio.addEventListener('change', () => {
         const v = Number(ratio.value);
         settings.bytesPerToken = Number.isFinite(v) && v >= 1 ? v : DEFAULTS.bytesPerToken;
         ratio.value = String(settings.bytesPerToken);
         saveSettings(settings);
+        updatePanelStats();
     });
-    document.getElementById('tfe-clear').addEventListener('click', async () => {
-        await storeClear();
+    document.getElementById('tfe-reset').addEventListener('click', () => {
         resetStats();
         updatePanelStats();
-        await refreshPanelMeta();
         if (window.toastr) {
-            window.toastr.success('Token estimate cache cleared');
+            window.toastr.success('Token estimate session counters reset');
         }
     });
 
     updatePanelStats();
-    refreshPanelMeta();
     return true;
 }
 

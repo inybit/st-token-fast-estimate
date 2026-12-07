@@ -6,7 +6,7 @@
   "js": "index.js",
   "css": "style.css",
   "author": "inybit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "homePage": "https://github.com/inybit/st-token-fast-estimate",
-  "description": "Instant token-count estimates with background backfill for SillyTavern tokenizer requests."
+  "description": "Answer SillyTavern tokenizer count requests locally instead of one HTTP round-trip per message, with sparse sampling to keep the bytes-per-token divisor calibrated."
 }
