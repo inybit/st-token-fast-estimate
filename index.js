@@ -27,7 +27,7 @@
  * Every non-tokenizer jQuery.ajax call is forwarded untouched.
  */
 
-import { MODULE_NAME, COUNT_PATH, getSettingsRoot, estimateTokens, stats } from './shared.js';
+import { MODULE_NAME, COUNT_PATH, getSettingsRoot, estimateTokens, stats, makeCacheKey } from './shared.js';
 import { storeSet, hydrateSyncCache, isPersisted, storeCount } from './storage.js';
 import { writeStCache } from './st-cache.js';
 import { mountPanel, updatePanelStats, setInactiveReason, refreshPanelMeta, startPanelAutoRefresh, isPanelTimerRunning } from './panel.js';
@@ -160,7 +160,7 @@ async function fetchOne(url, message, retried = false) {
 /** Background: fetch the real counts and persist them. */
 async function backfill(url, model, messages) {
     for (const message of messages) {
-        const key = model + '\u0000' + JSON.stringify(message);
+        const key = makeCacheKey(model, message);
         if (stats.pendingBackfill.has(key)) {
             continue;
         }
@@ -199,7 +199,7 @@ function handleCount(options) {
     let total = 0;
     let missing = [];
     for (const message of messages) {
-        const key = model + '\u0000' + JSON.stringify(message);
+        const key = makeCacheKey(model, message);
         const known = stats.syncCache.get(key);
         if (typeof known === 'number') {
             stats.served++;

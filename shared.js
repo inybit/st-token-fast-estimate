@@ -14,7 +14,10 @@ export const COUNT_PATH = /\/api\/tokenizers\/[^/]*\/?(?:remote\/[^/]+\/)?count(
 
 export const STORE = {
     dbName: 'TokenFastEstimate',
-    dbVersion: 1,
+    // v2: cache keys became hashes instead of raw JSON payloads. Bumping the
+    // version is the only way to drop the old, now-unreachable entries — an
+    // unchanged version never fires onupgradeneeded.
+    dbVersion: 2,
     storeName: 'counts',
 };
 
@@ -117,6 +120,22 @@ export function getStringHash(str, seed = 0) {
     h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
 
     return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+}
+
+/**
+ * Cache key for one message.
+ *
+ * Hashes the serialized message instead of storing it: a raw
+ * JSON.stringify(message) key runs to several KB per entry, which bloats
+ * IndexedDB by orders of magnitude for no benefit. A 32-bit hash keeps the key
+ * ~10 bytes, and ST accepts the same collision risk in its own token cache.
+ *
+ * @param {string} model Tokenizer model from the count request URL.
+ * @param {unknown} message Message object being counted.
+ * @returns {string} Stable, short cache key.
+ */
+export function makeCacheKey(model, message) {
+    return `${model}\u0000${getStringHash(JSON.stringify(message))}`;
 }
 
 /**

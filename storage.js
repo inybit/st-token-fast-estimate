@@ -36,10 +36,22 @@ function openDb() {
             console.debug(MODULE_NAME, 'indexedDB unavailable', e);
             return resolve(null);
         }
-        req.onupgradeneeded = () => {
+        req.onupgradeneeded = event => {
             const db = req.result;
+            let store;
             if (!db.objectStoreNames.contains(STORE.storeName)) {
-                db.createObjectStore(STORE.storeName);
+                store = db.createObjectStore(STORE.storeName);
+            } else {
+                store = req.transaction.objectStore(STORE.storeName);
+            }
+            // v1 -> v2: old keys were raw JSON payloads, unreachable under the
+            // new hash keys. Drop them rather than keep dead weight forever.
+            if (event.oldVersion > 0 && event.oldVersion < 2) {
+                try {
+                    store.clear();
+                } catch (e) {
+                    console.debug(MODULE_NAME, 'could not clear legacy cache', e);
+                }
             }
         };
         req.onsuccess = () => {
