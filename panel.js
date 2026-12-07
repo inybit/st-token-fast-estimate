@@ -27,6 +27,10 @@ export async function refreshPanelMeta() {
 
 let metaTimer = null;
 
+export function isPanelTimerRunning() {
+    return metaTimer !== null;
+}
+
 /**
  * Keep the meta row fresh: the persisted flag flips once IndexedDB opens and
  * the cached-entry count grows as backfills land, so a one-shot paint shows

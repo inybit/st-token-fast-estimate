@@ -28,9 +28,9 @@
  */
 
 import { MODULE_NAME, COUNT_PATH, getSettingsRoot, estimateTokens, stats } from './shared.js';
-import { storeSet, hydrateSyncCache } from './storage.js';
+import { storeSet, hydrateSyncCache, isPersisted, storeCount } from './storage.js';
 import { writeStCache } from './st-cache.js';
-import { mountPanel, updatePanelStats, setInactiveReason, refreshPanelMeta, startPanelAutoRefresh } from './panel.js';
+import { mountPanel, updatePanelStats, setInactiveReason, refreshPanelMeta, startPanelAutoRefresh, isPanelTimerRunning } from './panel.js';
 
 let installed = false;
 let originalAjax = null;
@@ -292,6 +292,18 @@ function boot() {
         });
         console.debug(MODULE_NAME, 'boot ok', problems.length ? `(inactive: ${problems.join(', ')})` : '');
     });
+
+    // Diagnostic handle: the panel can only show a summary, and a stale label
+    // is indistinguishable from a broken store by looking at the DOM alone.
+    // Expose the live module state so `__tfe` answers what the panel shows.
+    window.__tfe = {
+        isPersisted,
+        storeCount,
+        stats,
+        problems,
+        refresh: refreshPanelMeta,
+        isTimerRunning: () => isPanelTimerRunning(),
+    };
 }
 
 const BOOT_RETRY_MS = 250;
